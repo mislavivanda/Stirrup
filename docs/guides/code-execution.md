@@ -71,9 +71,9 @@ The allowlist is configured and matched the same way in every backend
 
 When an allowlist is set, Stirrup parses each command into an argument list and
 checks that list against your patterns, so what was vetted is exactly what runs.
-`LocalCodeExecToolProvider` and `DockerCodeExecToolProvider` execute the argument
-list directly, with no shell involved. `E2BCodeExecToolProvider` and
-`DaytonaCodeExecToolProvider` are the exceptions: their APIs accept only a
+`LocalCodeExecToolProvider`, `DockerCodeExecToolProvider`, and
+`DaytonaCodeExecToolProvider` execute the argument list directly, with no shell
+involved. `E2BCodeExecToolProvider` is the exception: the E2B API accepts only a
 command string, so the vetted arguments are quoted back into one and run by the
 sandbox shell, with every argument quoted so there is nothing left for it to
 expand.
@@ -205,6 +205,7 @@ Executes code in Daytona cloud sandboxes for maximum isolation.
 
 !!! note
     Requires `pip install stirrup[daytona]` (or: `uv add stirrup[daytona]`) and `DAYTONA_API_KEY` environment variable.
+    Runs on Daytona Cloud, through version 2 of its API. A self-hosted Daytona or a custom API URL is not supported.
 
 ```python
 from stirrup import Agent
@@ -227,25 +228,63 @@ async with agent.session(
     await session.run("Analyze the CSV files and create a report")
 ```
 
-### With Snapshot
+### Sandbox Lifetime
+
+Daytona deletes the sandbox when the session ends, or `timeout` seconds after it started, even while
+the agent is still working. The default is 10 minutes, so raise it for longer runs:
 
 ```python
 from stirrup.tools.code_backends.daytona import DaytonaCodeExecToolProvider
 
 provider = DaytonaCodeExecToolProvider(
-    snapshot="my-snapshot",  # Your Daytona snapshot name
+    timeout=3600,  # The sandbox lives for an hour at most
+    create_timeout=300,  # Give up if it has not started after 5 minutes
 )
 ```
 
-Commands run through per-command sandbox sessions, so stdout and stderr are
-captured separately and no shell state leaks between `code_exec` calls. The
-working directory is resolved from the snapshot or image at startup, so custom
-snapshots with any `WORKDIR` are fully supported for output-file saving.
+When Daytona has no free capacity, a new sandbox waits for it in a queue. A sandbox that has not
+started within `create_timeout` seconds (3 minutes by default) is deleted, and entering the session
+raises `daytona.v2.QueueTimeoutError`.
 
-The `timeout` parameter sets the sandbox lifetime in seconds (converted to
-Daytona's `ttl_minutes`, rounded up to whole minutes), after which the sandbox
-is destroyed regardless of state. Use `image` (mutually exclusive with
-`snapshot`) to create a sandbox from a specific image instead.
+### With Image
+
+```python
+from daytona.v2 import ImageBuilder
+
+from stirrup.tools.code_backends.daytona import DaytonaCodeExecToolProvider
+
+# From a registry
+provider = DaytonaCodeExecToolProvider(image="python:3.12-slim")
+
+# From a Dockerfile
+provider = DaytonaCodeExecToolProvider(
+    image=ImageBuilder.from_dockerfile("FROM python:3.12-slim\nRUN pip install pandas"),
+)
+```
+
+Daytona pulls or builds the image on first use and reuses it afterwards. A name without a tag, such as
+`image="my-image"`, is an image that is already in your Daytona project.
+
+Commands start in the `WORKDIR` of the image, or in the home directory if it sets none. Input files are
+uploaded there, and only files inside it can be saved.
+
+### Configuration Options
+
+Other options of Daytona's `create()` go into `sandbox_kwargs`:
+
+```python
+from daytona.v2 import Resources
+
+from stirrup.tools.code_backends.daytona import DaytonaCodeExecToolProvider
+
+provider = DaytonaCodeExecToolProvider(
+    sandbox_kwargs={
+        "env": {"LOG_LEVEL": "debug"},
+        "resources": Resources(cpu=2, memory_mib=4096),
+        "network_policy": {"block_all": True},
+    },
+)
+```
 
 ## File Operations
 

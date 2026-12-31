@@ -1,34 +1,40 @@
 """Daytona cloud execution environment backend for code execution."""
 
-import math
-import shlex
+import asyncio
+import logging
+import posixpath
+import signal
 import uuid
+from collections.abc import Awaitable, Callable
+from functools import partial
 from pathlib import Path, PurePosixPath
 
+import anyio
 from pydantic import ValidationError
 
 try:
-    from daytona import (
-        AsyncDaytona,
+    from daytona import AsyncDaytona, AsyncDaytonaV2Client, DaytonaConfig
+    from daytona.v2 import (
+        DISABLED,
+        AsyncImagesService,
         AsyncSandbox,
-        CreateSandboxFromImageParams,
-        CreateSandboxFromSnapshotParams,
-        DaytonaConfig,
         DaytonaError,
-        DaytonaNotFoundError,
-        DaytonaTimeoutError,
-        DaytonaValidationError,
-        FileUpload,
-        Image,
-        SessionExecuteRequest,
+        ImageBuilder,
+        InvalidFilePathError,
+        NotFoundError,
+        ProcessResult,
+        QueueTimeoutError,  # new in 2.20, the oldest supported version
+        RequestTimeoutError,
+        SandboxCreateConnectionError,
+        SandboxCreateRequestTimeoutError,
+        SandboxTerminalStateError,
     )
+    from daytona.v2 import FileNotFoundError as DaytonaFileNotFoundError
 except ImportError as e:
     raise ImportError(
-        "Requires installation of the daytona extra. Install with (for example): "
+        "Requires daytona>=2.20,<3, which is not installed or too old. Install with (for example): "
         "`uv pip install stirrup[daytona]` or `uv add stirrup[daytona]`",
     ) from e
-
-import logging
 
 from stirrup.constants import SANDBOX_REQUEST_TIMEOUT, SANDBOX_TIMEOUT
 from stirrup.core.models import ImageContentBlock, Tool, ToolUseCountMetadata
@@ -45,34 +51,25 @@ from .base import (
 
 logger = logging.getLogger(__name__)
 
-
-def _quote_argv_for_shell(argv: list[str]) -> str:
-    """Render argv as a shell command string that runs exactly those arguments.
-
-    Every argument is quoted. The command word is quoted even when it would
-    not normally need it, so the shell cannot treat it as a reserved word
-    (``time``) or an assignment — only as a plain command lookup. This matches
-    the behavior of the backends that skip the shell entirely.
-    """
-    head = "'" + argv[0].replace("'", "'\"'\"'") + "'"
-    return f"{head} {shlex.join(argv[1:])}" if len(argv) > 1 else head
+# Seconds to keep waiting after a deadline that Daytona enforces, so that its own report (a
+# QueueTimeoutError, or the partial output of a killed command) arrives before we give up.
+_CREATE_REPORT_MARGIN = 15
+_COMMAND_REPORT_MARGIN = 10
 
 
 class DaytonaCodeExecToolProvider(CodeExecToolProvider):
     """Daytona cloud code execution tool provider.
 
-    Credentials are read from the ``DAYTONA_API_KEY``, ``DAYTONA_API_URL``, and
-    ``DAYTONA_TARGET`` environment variables unless an explicit ``config`` is
-    provided.
+    Creates one sandbox on Daytona Cloud (API v2) per session and deletes it at the end. The API key
+    is read from the ``DAYTONA_API_KEY`` environment variable unless ``config`` sets one.
 
-    Commands run through per-command sandbox sessions, so stdout and stderr are
-    captured separately and no shell state (working directory, variables) leaks
-    between ``code_exec`` invocations.
+    Commands start in the sandbox's default directory: the image's ``WORKDIR``, or the home
+    directory. Uploaded files go there, and output files must be inside it.
 
     Usage with Agent:
         from stirrup.clients.chat_completions_client import ChatCompletionsClient
 
-        provider = DaytonaCodeExecToolProvider(timeout=600, snapshot="my-snapshot")
+        provider = DaytonaCodeExecToolProvider(timeout=3600, image="python:3.12-slim")
         client = ChatCompletionsClient(model="gpt-5.6-luna", max_tokens=8_192, context_window_tokens=1_000_000)
         agent = Agent(client=client, name="assistant", tools=[provider])
         async with agent.session() as session:
@@ -88,11 +85,9 @@ class DaytonaCodeExecToolProvider(CodeExecToolProvider):
         self,
         *,
         timeout: int = SANDBOX_TIMEOUT,
-        request_timeout: int = SANDBOX_REQUEST_TIMEOUT,
-        snapshot: str | None = None,
-        image: "str | Image | None" = None,
-        auto_stop_interval: int = 0,
-        config: "DaytonaConfig | None" = None,
+        create_timeout: int = SANDBOX_REQUEST_TIMEOUT,
+        image: str | ImageBuilder | None = None,
+        config: DaytonaConfig | None = None,
         allowed_commands: list[str] | None = None,
         sandbox_kwargs: dict | None = None,
         shell_timeout: int = SHELL_TIMEOUT,
@@ -100,56 +95,40 @@ class DaytonaCodeExecToolProvider(CodeExecToolProvider):
         """Initialize Daytona execution environment configuration.
 
         Args:
-            timeout: Execution environment lifetime in seconds (default: 10
-                minutes). Converted to Daytona's wall-clock ``ttl_minutes``
-                (rounded up to whole minutes; the API only accepts integer
-                minutes), after which the sandbox is destroyed regardless of
-                state.
-            request_timeout: Timeout in seconds for individual API operations
-                (sandbox creation, file transfers).
-            snapshot: Optional Daytona snapshot name to create the sandbox
-                from. When neither ``snapshot`` nor ``image`` is given, the
-                default Daytona snapshot is used.
-            image: Optional image (name or declarative ``Image``) to create
-                the sandbox from. Mutually exclusive with ``snapshot``.
-            auto_stop_interval: Inactivity interval in minutes after which
-                Daytona stops the sandbox. Defaults to 0 (disabled) so the
-                sandbox lives for exactly ``timeout``; set a positive value
-                to re-enable Daytona's native inactivity auto-stop.
-            config: Optional ``DaytonaConfig`` with explicit ``api_key``,
-                ``api_url``, and ``target``. When None, the SDK reads the
-                ``DAYTONA_*`` environment variables.
+            timeout: Execution environment lifetime in seconds (default: 10 minutes).
+                Daytona deletes the sandbox when it ends, even while it is in use,
+                so choose a value above the longest run you expect.
+            create_timeout: Seconds the sandbox has to start (default: 3 minutes),
+                including any wait for free capacity. A sandbox that misses this
+                deadline is deleted and entering the provider fails. An ``image``
+                that has to be pulled or built first gets the same time for that.
+            image: What the sandbox boots from. A registry reference with a tag,
+                digest or path (``"python:3.12-slim"``) is pulled and a
+                ``daytona.v2.ImageBuilder`` is built, both only on first use. Any
+                other string is the name or id of an image in your Daytona project.
+                Defaults to Daytona's base image, which has Python and Git.
+            config: Optional ``DaytonaConfig``, for example with an ``api_key``.
             allowed_commands: Optional list of regex patterns. When set,
-                             commands are matched against the patterns and
-                             re-quoted so the sandbox shell runs exactly the
-                             parsed arguments, with nothing expanded. When
+                             commands are matched against the patterns and run
+                             without a shell, with literal arguments. When
                              None, all commands are allowed and run through
-                             the shell unchanged.
-            sandbox_kwargs: Additional keyword arguments forwarded to the
-                            sandbox creation params (e.g. ``env_vars={...}``,
-                            ``labels={...}``, ``ephemeral=True``,
-                            ``resources=Resources(cpu=2)``). Explicit arguments
-                            (``snapshot``, ``image``, ``auto_stop_interval``,
-                            and the ``ttl_minutes`` derived from ``timeout``)
-                            take precedence over matching keys here.
+                             a shell.
+            sandbox_kwargs: Additional keyword arguments forwarded to the v2
+                            ``create()`` (e.g. ``env={...}``, ``labels={...}``,
+                            ``resources=Resources(...)``, ``network_policy={...}``).
+                            Values derived from the arguments above take
+                            precedence over matching keys here.
             shell_timeout: Per-command wall-clock timeout (seconds) for every
                 ``code_exec`` invocation, and the default for direct
                 ``run_command`` calls that pass ``timeout=None``. Defaults to
                 ``SHELL_TIMEOUT``. Distinct from ``timeout`` above, which is the
                 sandbox lifetime.
 
-        Raises:
-            ValueError: If both ``snapshot`` and ``image`` are provided.
-
         """
         super().__init__(allowed_commands=allowed_commands, shell_timeout=shell_timeout)
-        if snapshot is not None and image is not None:
-            raise ValueError("Provide either `snapshot` or `image`, not both.")
         self._timeout = timeout
-        self._request_timeout = request_timeout
-        self._snapshot = snapshot
+        self._create_timeout = create_timeout
         self._image = image
-        self._auto_stop_interval = auto_stop_interval
         self._config = config
         self._sandbox_kwargs = sandbox_kwargs or {}
         self._daytona: AsyncDaytona | None = None
@@ -157,32 +136,121 @@ class DaytonaCodeExecToolProvider(CodeExecToolProvider):
         self._work_dir: str | None = None
 
     async def __aenter__(self) -> Tool[CodeExecutionParams, ToolUseCountMetadata]:
-        """Initialize the Daytona sandbox environment and return the code_exec tool."""
-        kwargs: dict = {
-            **self._sandbox_kwargs,
-            "ttl_minutes": max(1, math.ceil(self._timeout / 60)),
-            "auto_stop_interval": self._auto_stop_interval,
-        }
-        if self._image is not None:
-            params: CreateSandboxFromImageParams | CreateSandboxFromSnapshotParams = CreateSandboxFromImageParams(
-                image=self._image, **kwargs
-            )
-        else:
-            if self._snapshot is not None:
-                kwargs["snapshot"] = self._snapshot
-            params = CreateSandboxFromSnapshotParams(**kwargs)
+        """Create the Daytona sandbox and return the code_exec tool.
 
+        Raises:
+            daytona.v2.QueueTimeoutError: If Daytona had no free capacity within ``create_timeout``.
+            RuntimeError: If the image cannot be pulled or built.
+            TimeoutError: If the image is not ready within ``create_timeout``.
+        """
         self._daytona = AsyncDaytona(self._config)
         try:
-            self._sbx = await self._daytona.create(params, timeout=float(self._request_timeout))
-            # The working directory is snapshot/image-dependent; resolve it once so
-            # output-path validation is anchored at the actual execution root.
-            self._work_dir = await self._sbx.get_work_dir()
+            client = self._daytona.v2
+            self._sbx = await self._create_sandbox(client, await self._prepare_image(client.images))
+            # Physical path, so that it can be compared with the paths readlink and realpath print.
+            self._work_dir = (await self._run_trusted("pwd", "-P")).stdout.removesuffix("\n")
         except BaseException:
             await self._cleanup()
             raise
 
         return self.get_code_exec_tool()
+
+    async def _prepare_image(self, images: AsyncImagesService) -> str | None:
+        """Pull or build the configured image and return what to create the sandbox from.
+
+        Daytona reuses an identical pull or build, so only the first session waits for it.
+        """
+        image = self._image
+        # Names of images in Daytona never contain these characters.
+        if isinstance(image, str) and any(char in image for char in ":/@"):
+            image = ImageBuilder.from_registry(image)
+        if not isinstance(image, ImageBuilder):
+            return image
+
+        built = await images.build(
+            image,
+            region=self._sandbox_kwargs.get("region"),
+            cpu_arch=self._sandbox_kwargs.get("cpu_arch"),
+            create_timeout_seconds=self._create_timeout,
+        )
+        try:
+            built = await images.get(built.id, wait="ready", timeout=self._create_timeout)
+        except RequestTimeoutError as exc:
+            raise TimeoutError(
+                f"Daytona image {built.id} was not ready after {self._create_timeout} seconds. "
+                "Daytona keeps building it, so try again later or raise `create_timeout`."
+            ) from exc
+        if built.status != "ready":
+            raise RuntimeError(f"Failed to prepare Daytona image {built.id}: {built.error or built.status}")
+        return built.id
+
+    async def _create_sandbox(self, client: AsyncDaytonaV2Client, image: str | None) -> AsyncSandbox:
+        """Create a sandbox and wait until it runs. No sandbox is left behind if that fails.
+
+        Without free capacity Daytona queues a create, by default for up to a day. ``create_timeout``
+        limits that, and deleting a sandbox that is late keeps it from starting unused.
+        """
+        create = partial(
+            client.create,
+            image,
+            **{
+                **self._sandbox_kwargs,
+                "lifecycle_policy": {
+                    # Also turns off an idle timeout that the Daytona project may set by default.
+                    "idle_expiry_seconds": DISABLED,
+                    **self._sandbox_kwargs.get("lifecycle_policy", {}),
+                    "timeout_seconds": self._timeout,
+                    "on_timeout": "delete",
+                },
+                "create_timeout_seconds": self._create_timeout,
+                "idempotency_key": uuid.uuid4().hex,
+            },
+        )
+        try:
+            sandbox = await create(wait_seconds=self._create_timeout + _CREATE_REPORT_MARGIN)
+            if sandbox.state != "started":
+                error_type = QueueTimeoutError if sandbox.state == "queued" else SandboxTerminalStateError
+                raise error_type(sandbox.id, sandbox.state, operation="create")
+            return sandbox
+        except SandboxTerminalStateError as exc:
+            exc.add_note(
+                f"It had {self._create_timeout} seconds to start (`create_timeout`), including any wait for capacity."
+            )
+            await self._delete_sandbox(client, exc.sandbox_id)
+            raise
+        except (asyncio.CancelledError, SandboxCreateConnectionError, SandboxCreateRequestTimeoutError):
+            await self._delete_unanswered_create(client, create)
+            raise
+
+    async def _delete_unanswered_create(
+        self, client: AsyncDaytonaV2Client, create: Callable[..., Awaitable[AsyncSandbox]]
+    ) -> None:
+        """Delete the sandbox of a create whose response, and so whose sandbox id, was lost.
+
+        Sent again with the same idempotency key, the create returns that sandbox, not a second one.
+        """
+        with anyio.CancelScope(shield=True):
+            try:
+                sandbox_id = (await create(wait_seconds=0)).id
+            except SandboxTerminalStateError as exc:
+                sandbox_id = exc.sandbox_id
+            except DaytonaError as exc:
+                logger.warning("Could not check whether an interrupted create left a Daytona sandbox: %s", exc)
+                return
+            await self._delete_sandbox(client, sandbox_id)
+
+    async def _delete_sandbox(self, client: AsyncDaytonaV2Client, sandbox_id: str) -> None:
+        """Delete a sandbox, even while being cancelled. A failure is only logged."""
+        with anyio.CancelScope(shield=True):
+            try:
+                await client.delete(sandbox_id)
+            except DaytonaError as exc:
+                logger.warning(
+                    "Failed to delete Daytona sandbox %s, which ends after %d seconds: %s",
+                    sandbox_id,
+                    self._timeout,
+                    exc,
+                )
 
     async def __aexit__(
         self,
@@ -195,18 +263,16 @@ class DaytonaCodeExecToolProvider(CodeExecToolProvider):
 
     async def _cleanup(self) -> None:
         """Delete the sandbox (if any) and close the Daytona client."""
-        try:
-            if self._sbx is not None:
-                try:
-                    await self._sbx.delete()
-                except DaytonaNotFoundError:
-                    logger.debug("Daytona sandbox already deleted.")
-        finally:
-            self._sbx = None
-            self._work_dir = None
-            if self._daytona is not None:
-                await self._daytona.close()
-                self._daytona = None
+        daytona, sandbox = self._daytona, self._sbx
+        self._daytona = self._sbx = self._work_dir = None
+        if daytona is None:
+            return
+        with anyio.CancelScope(shield=True):
+            try:
+                if sandbox is not None:
+                    await self._delete_sandbox(daytona.v2, sandbox.id)
+            finally:
+                await daytona.close()
 
     def _require_sandbox(self) -> AsyncSandbox:
         """Return the active sandbox or raise if the environment is not started."""
@@ -216,42 +282,19 @@ class DaytonaCodeExecToolProvider(CodeExecToolProvider):
             )
         return self._sbx
 
-    async def _run_in_session(self, cmd: str, *, timeout: int) -> CommandResult:
-        """Run one command in a fresh sandbox session and return its raw result.
+    def _absolute(self, path: str) -> str:
+        """Anchor a path at the working directory. Daytona only takes absolute paths without ``..``."""
+        if self._work_dir is None:
+            raise RuntimeError("ExecutionEnvironment not started.")
+        return posixpath.normpath(posixpath.join(self._work_dir, path))
 
-        Each command gets its own session so stdout and stderr are captured
-        separately while shell state still cannot leak between commands. The
-        session is always torn down afterwards, which also kills the command
-        if it outlived ``timeout``.
-
-        Runs ``cmd`` exactly as given, with no allowlist check. Only pass
-        trusted, internally built commands here; model-generated commands
-        must go through ``run_command``, which enforces the allowlist.
-
-        The command is wrapped in a subshell because session commands run in
-        the session's own shell: a bare ``exit`` would otherwise terminate the
-        session before its exit code and output can be reported. The trailing
-        newline keeps a final ``# comment`` from swallowing the closing paren.
-        """
-        sbx = self._require_sandbox()
-        session_id = f"stirrup-{uuid.uuid4().hex}"
-        await sbx.process.create_session(session_id)
-        try:
-            response = await sbx.process.execute_session_command(
-                session_id,
-                SessionExecuteRequest(command=f"( {cmd}\n)", run_async=False),
-                timeout=timeout,
-            )
-            return CommandResult(
-                exit_code=response.exit_code if response.exit_code is not None else 0,
-                stdout=response.stdout or "",
-                stderr=response.stderr or "",
-            )
-        finally:
-            try:
-                await sbx.process.delete_session(session_id)
-            except DaytonaError as exc:
-                logger.debug("Failed to delete Daytona session %s: %s", session_id, exc)
+    async def _run_trusted(self, *argv: str) -> ProcessResult:
+        """Run an internally built command without a shell. The allowlist does not apply."""
+        return await self._require_sandbox().exec(
+            argv=argv,
+            execution_timeout=self._shell_timeout,
+            timeout=self._shell_timeout + _COMMAND_REPORT_MARGIN,
+        )
 
     async def run_command(self, cmd: str, *, timeout: int | None = None) -> CommandResult:
         """Execute command in Daytona execution environment, returning raw CommandResult.
@@ -261,193 +304,119 @@ class DaytonaCodeExecToolProvider(CodeExecToolProvider):
             timeout: Per-call wall-clock timeout (seconds). If None, falls back
                 to ``self._shell_timeout`` set in ``__init__``.
         """
-        self._require_sandbox()
+        sandbox = self._require_sandbox()
         if timeout is None:
             timeout = self._shell_timeout
 
-        # With an allowlist, run the parsed argv. Daytona only accepts a command
-        # string, so re-quote the argv; the sandbox shell then runs exactly
-        # those arguments with nothing to expand.
+        # With an allowlist, the parsed argv must run directly (no shell).
         argv, rejection = self._prepare_command(cmd)
         if rejection is not None:
             return rejection
-        if argv is not None:
-            cmd = _quote_argv_for_shell(argv)
 
         try:
-            return await self._run_in_session(cmd, timeout=timeout)
-        except DaytonaValidationError as exc:
-            return CommandResult(
-                exit_code=1,
-                stdout="",
-                stderr=str(exc),
-                error_kind="invalid_argument",
-                advice="Avoid NUL/control bytes and nested 'bash -lc'; use a quoted heredoc or base64 write.",
+            # `execution_timeout` makes the sandbox kill the command and everything it started.
+            # `timeout` only ends our wait, in case the sandbox does not answer.
+            result = await sandbox.exec(
+                cmd if argv is None else None,
+                argv=argv,
+                execution_timeout=timeout,
+                timeout=timeout + _COMMAND_REPORT_MARGIN,
             )
-        except DaytonaTimeoutError as exc:
+        except DaytonaError as exc:
+            # This code is about the sandbox itself. Others are specific, such as PROCESS_NOT_FOUND.
+            if exc.code == "NOT_FOUND":
+                logger.warning("Daytona sandbox %s is gone. Its lifetime was %d seconds.", sandbox.id, self._timeout)
+                return CommandResult(
+                    exit_code=1,
+                    stdout="",
+                    stderr=f"The sandbox and its files are gone. Its lifetime was {self._timeout} seconds.",
+                    error_kind="sandbox_not_found",
+                    advice="No more commands can run. Finish with what you have.",
+                )
+            return CommandResult(exit_code=1, stdout="", stderr=str(exc), error_kind="execution_error")
+
+        if result.reason == "timed_out":
+            message = f"Command timed out after {timeout} seconds"
             return CommandResult(
-                exit_code=1,
-                stdout="",
-                stderr=str(exc),
+                exit_code=124,
+                stdout=result.stdout,
+                stderr=f"{result.stderr}\n{message}" if result.stderr else message,
                 error_kind="timeout",
             )
+        if result.signal is not None:
+            # Killed by a signal: report 128 + its number, as a shell does.
+            exit_code = 128 + getattr(signal, f"SIG{result.signal}", 0)
+        elif result.exit_code is not None:
+            exit_code = result.exit_code
+        else:
+            return CommandResult(
+                exit_code=1,
+                stdout=result.stdout,
+                stderr=f"{result.stderr}\nThe command ended without an exit code ({result.reason})".strip(),
+                error_kind="execution_error",
+            )
+        return CommandResult(exit_code=exit_code, stdout=result.stdout, stderr=result.stderr)
 
     async def read_file_bytes(self, path: str) -> bytes:
         """Read file content as bytes from the Daytona sandbox.
 
-        Args:
-            path: File path within the sandbox.
-
-        Returns:
-            File contents as bytes.
-
         Raises:
             RuntimeError: If environment not started.
             FileNotFoundError: If file does not exist.
-
+            ValueError: If path is a directory or another non-regular file.
         """
-        sbx = self._require_sandbox()
-
-        if not await self.file_exists(path):
-            raise FileNotFoundError(f"File not found: {path}")
-
-        # `download_file` dispatches on positional args; the timeout must stay positional.
-        file_bytes = await sbx.fs.download_file(path, self._request_timeout)
-        return bytes(file_bytes)
+        sandbox = self._require_sandbox()
+        try:
+            return await sandbox.fs.read_bytes(self._absolute(path))
+        except DaytonaFileNotFoundError as exc:
+            raise FileNotFoundError(f"File not found: {path}") from exc
+        except InvalidFilePathError as exc:
+            raise ValueError(f"Path is not a file: {path}") from exc
 
     async def write_file_bytes(self, path: str, content: bytes) -> None:
-        """Write bytes to a file in the Daytona sandbox.
+        """Write bytes to a file in the Daytona sandbox, creating parent directories."""
+        await self._require_sandbox().fs.write_bytes(self._absolute(path), content)
 
-        Args:
-            path: Destination path within the sandbox.
-            content: File contents to write.
-
-        Raises:
-            RuntimeError: If environment not started.
-
-        """
-        sbx = self._require_sandbox()
-        await sbx.fs.upload_file(content, path, timeout=self._request_timeout)
+    async def _test(self, flag: str, path: str) -> bool:
+        """Run ``test`` on a path. Unlike Daytona's ``fs.stat``, it follows symlinks."""
+        try:
+            return (await self._run_trusted("test", flag, self._absolute(path))).exit_code == 0
+        except NotFoundError:  # the sandbox is gone, and its files with it
+            return False
 
     async def file_exists(self, path: str) -> bool:
-        """Check if a file exists in the Daytona sandbox.
-
-        Args:
-            path: File path within the sandbox.
-
-        Returns:
-            True if the file exists, False otherwise.
-
-        Raises:
-            RuntimeError: If environment not started.
-
-        """
-        sbx = self._require_sandbox()
-        try:
-            await sbx.fs.get_file_info(path)
-        except DaytonaNotFoundError:
-            return False
-        return True
+        """Check if a path exists in the Daytona sandbox and is a regular file."""
+        return await self._test("-f", path)
 
     async def is_directory(self, path: str) -> bool:
-        """Check if a path is a directory in the Daytona sandbox.
-
-        Args:
-            path: Path within the sandbox.
-
-        Returns:
-            True if the path exists and is a directory, False otherwise.
-
-        Raises:
-            RuntimeError: If environment not started.
-
-        """
-        sbx = self._require_sandbox()
-        try:
-            info = await sbx.fs.get_file_info(path)
-        except DaytonaNotFoundError:
-            return False
-        return bool(info.is_dir)
+        """Check if a path exists in the Daytona sandbox and is a directory."""
+        return await self._test("-d", path)
 
     async def list_files(self, path: str) -> list[str]:
         """List all files recursively in a directory within the Daytona sandbox.
 
-        Args:
-            path: Directory path within the sandbox.
-
         Returns:
-            List of file paths (relative to the given path) for all files in the directory.
-            Returns an empty list if the path is a file or doesn't exist.
-
-        Raises:
-            RuntimeError: If environment not started.
-
+            File paths relative to the given path, or an empty list if it is not a directory.
         """
-        self._require_sandbox()
-
-        if not await self.is_directory(path):
-            return []
-
-        # Use find command to list all files recursively
-        result = await self.run_command(f"find {path} -type f")
-        if result.exit_code != 0:
-            return []
-
-        files = []
-        for line in result.stdout.strip().split("\n"):
-            if line:
-                # Convert absolute path to relative path
-                rel_path = line.removeprefix(f"{path}/").removeprefix(path)
-                if rel_path.startswith("/"):
-                    rel_path = rel_path[1:]
-                if rel_path:
-                    files.append(rel_path)
-        return files
+        # The trailing slash follows a symlink to a directory and makes find fail on a file.
+        root = posixpath.join(self._absolute(path), "")
+        result = await self._run_trusted("find", root, "-type", "f", "-print0")
+        return [file.removeprefix(root) for file in result.stdout.split("\0") if file]
 
     def output_source_roots(self) -> tuple[OutputSourceRoot, ...]:
         """Return absolute execution roots accepted when resolving output paths."""
-        if self._work_dir is None:
-            return ()
-        return (OutputSourceRoot(path=self._work_dir),)
-
-    async def _canonicalize_path(self, path: str, *, require_exists: bool) -> str | None:
-        """Resolve one path with realpath inside the sandbox, or None on failure.
-
-        Parses newline-terminated output instead of ``realpath -z``: the
-        session transport is not NUL-safe on every snapshot/image (some strip
-        NUL bytes from stdout), while realpath always terminates its single
-        result with exactly one newline. Resolving one path per call means
-        the output never needs splitting, so even filenames containing
-        newlines survive.
-        """
-        flag = "-e" if require_exists else "-m"
-        result = await self._run_in_session(
-            f"realpath {flag} -- {shlex.quote(path)}",
-            timeout=self._shell_timeout,
-        )
-        if result.exit_code != 0 or not result.stdout.endswith("\n"):
-            return None
-        return result.stdout[:-1] or None
+        return (OutputSourceRoot(path=self._work_dir),) if self._work_dir is not None else ()
 
     async def resolve_output_source(self, source_path: str) -> str:
-        """Resolve a Daytona source and require a regular file inside the working root."""
-        sbx = self._require_sandbox()
-        if self._work_dir is None:
-            raise RuntimeError("ExecutionEnvironment not started.")
-
-        resolved = await self._canonicalize_path(source_path, require_exists=True)
-        if resolved is None:
+        """Resolve symlinks in a Daytona source and require it to be inside the working directory."""
+        # `readlink -f` rather than `realpath -e`, which BusyBox (Alpine images) does not have.
+        result = await self._run_trusted("readlink", "-f", self._absolute(source_path))
+        resolved = PurePosixPath(result.stdout.removesuffix("\n"))
+        if result.exit_code != 0:
             raise ValueError(f"Could not resolve Daytona output source: {source_path}")
-        resolved_path = PurePosixPath(resolved)
-        try:
-            resolved_path.relative_to(PurePosixPath(self._work_dir))
-        except ValueError as exc:
-            raise ValueError(f"Daytona output source is outside Daytona execution root: {source_path}") from exc
-
-        info = await sbx.fs.get_file_info(resolved_path.as_posix())
-        if info.is_dir:
-            raise ValueError("Path is not a file (is a directory)")
-        return resolved_path.as_posix()
+        if not resolved.is_relative_to(self._absolute("")):
+            raise ValueError(f"Daytona output source is outside Daytona execution root: {source_path}")
+        return resolved.as_posix()
 
     async def output_destination_identity(self, destination: str, output_root: Path | str) -> str:
         """Validate a cross-environment destination and return its canonical identity.
@@ -457,19 +426,17 @@ class DaytonaCodeExecToolProvider(CodeExecToolProvider):
             ValueError: If the destination escapes ``output_root`` or the
                 sandbox cannot canonicalize the paths.
         """
-        self._require_sandbox()
-
-        resolved_root = await self._canonicalize_path(str(output_root), require_exists=False)
-        resolved_destination = await self._canonicalize_path(destination, require_exists=False)
-        if resolved_root is None or resolved_destination is None:
-            raise ValueError(f"Could not resolve cross-environment output destination: {destination}")
-
-        try:
-            PurePosixPath(resolved_destination).relative_to(PurePosixPath(resolved_root))
-        except ValueError as exc:
-            raise ValueError(f"Output destination escapes output directory: {destination}") from exc
-
-        return PurePosixPath(resolved_destination).as_posix()
+        result = await self._run_trusted(
+            "realpath", "-zm", self._absolute(str(output_root)), self._absolute(destination)
+        )
+        if result.exit_code != 0:
+            raise ValueError(
+                f"Could not resolve cross-environment output destination {destination}: {result.stderr.strip()}"
+            )
+        resolved_root, resolved_destination = result.stdout.split("\0")[:2]
+        if not PurePosixPath(resolved_destination).is_relative_to(resolved_root):
+            raise ValueError(f"Output destination escapes output directory: {destination}")
+        return resolved_destination
 
     async def upload_files(
         self,
@@ -479,12 +446,8 @@ class DaytonaCodeExecToolProvider(CodeExecToolProvider):
     ) -> UploadFilesResult:
         """Upload files to the Daytona sandbox.
 
-        When source_env is None (local filesystem), all files are sent in a
-        single batched ``fs.upload_files()`` request that streams each file
-        from disk, so large uploads are not buffered into memory.
-        Directories are uploaded recursively, preserving their structure.
-        Because the batch is one request, a transfer failure reports every
-        planned file as failed.
+        When source_env is None (local filesystem), each file is streamed from
+        disk. Directories are uploaded recursively, preserving their structure.
 
         When source_env is provided (cross-environment transfer), files are copied
         using the base class implementation via read/write primitives.
@@ -496,96 +459,63 @@ class DaytonaCodeExecToolProvider(CodeExecToolProvider):
             source_env: If provided, paths are within source_env. If None, paths are
                         local filesystem paths.
             dest_dir: Destination directory in the sandbox.
-                      If None, files are placed in the sandbox working directory.
+                      If None, files are placed in the working directory.
 
         Returns:
             UploadFilesResult containing lists of uploaded files and any failures.
 
         """
-        sbx = self._require_sandbox()
+        sandbox = self._require_sandbox()
 
         # If source_env is provided, use the base class implementation (cross-env transfer)
         if source_env is not None:
             return await super().upload_files(*paths, source_env=source_env, dest_dir=dest_dir)
 
-        # Local filesystem - use the batched Daytona API
-        dest_base = dest_dir or self._work_dir
-        if dest_base is None:
-            raise RuntimeError("ExecutionEnvironment not started.")
+        dest_base = self._absolute(dest_dir or "")
         result = UploadFilesResult()
 
-        planned: list[UploadedFile] = []
-        for source in paths:
-            original_name = Path(source).name  # Get name BEFORE resolve
-            source = Path(source).resolve()
+        for path in paths:
+            original_name = Path(path).name  # Get name BEFORE resolve
+            source = Path(path).resolve()
 
-            if not source.exists():
+            if source.is_file():
+                files = [(source, original_name)]
+            elif source.is_dir():
+                # If dest_dir was explicitly provided, copy contents directly to dest_base
+                # Otherwise, create a subdirectory with the source's name
+                subdirectory = Path() if dest_dir else Path(source.name)
+                files = [
+                    (file, (subdirectory / file.relative_to(source)).as_posix())
+                    for file in source.rglob("*")
+                    if file.is_file()
+                ]
+            else:
                 result.failed[str(source)] = "File or directory does not exist"
                 logger.warning("Upload source does not exist: %s", source)
                 continue
 
-            if source.is_file():
-                planned.append(
-                    UploadedFile(
-                        source_path=source,
-                        dest_path=f"{dest_base}/{original_name}",
-                        size=source.stat().st_size,
-                    ),
-                )
-            elif source.is_dir():
-                # Upload all files in directory recursively
-                # If dest_dir was explicitly provided, copy contents directly to dest_base
-                # Otherwise, create a subdirectory with the source's name
-                for file_path in source.rglob("*"):
-                    if file_path.is_file():
-                        relative = file_path.relative_to(source)
-                        dest = f"{dest_base}/{relative}" if dest_dir else f"{dest_base}/{source.name}/{relative}"
-                        planned.append(
-                            UploadedFile(
-                                source_path=file_path,
-                                dest_path=dest,
-                                size=file_path.stat().st_size,
-                            ),
-                        )
+            for file, relative in files:
+                dest = posixpath.join(dest_base, relative)
+                try:
+                    await sandbox.fs.upload_file(file, dest)
+                    result.uploaded.append(UploadedFile(source_path=file, dest_path=dest, size=file.stat().st_size))
+                    logger.debug("Uploaded file: %s -> %s", file, dest)
+                except Exception as exc:
+                    result.failed[str(file)] = str(exc)
+                    logger.exception("Failed to upload: %s", file)
 
-        if not planned:
-            return result
-
-        uploads = [FileUpload(source=str(file.source_path), destination=file.dest_path) for file in planned]
-        try:
-            await sbx.fs.upload_files(uploads, timeout=self._request_timeout)
-        except Exception as exc:
-            for file in planned:
-                result.failed[str(file.source_path)] = str(exc)
-            logger.exception("Failed to upload files to Daytona sandbox")
-            return result
-
-        result.uploaded.extend(planned)
-        for file in planned:
-            logger.debug("Uploaded file: %s -> %s", file.source_path, file.dest_path)
         return result
 
     async def view_image(self, path: str) -> ImageContentBlock:
         """Read and return an image file from the Daytona execution environment.
 
-        Args:
-            path: Path to image file in the execution environment filesystem.
-
-        Returns:
-            ImageContentBlock containing the image data.
-
         Raises:
             RuntimeError: If execution environment not started.
             FileNotFoundError: If file does not exist.
-
+            ValueError: If path is a directory or not a valid image.
         """
-        if not path.lower().endswith((".png", ".jpg", ".jpeg")):
-            raise ValueError(f"Unsupported image type for `{path}`. Only .png, .jpg, or .jpeg are allowed.")
-
+        file_bytes = await self.read_file_bytes(path)
         try:
-            file_bytes = await self.read_file_bytes(path)
-            image = ImageContentBlock(data=file_bytes)
+            return ImageContentBlock(data=file_bytes)
         except ValidationError as e:
             raise ValueError("You submitted a corrupt/unsupported image file.") from e
-
-        return image

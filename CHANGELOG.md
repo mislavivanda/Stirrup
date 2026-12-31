@@ -13,6 +13,11 @@
   over the limit. Each agent counts only its own turns, so sub-agents take their own
   `max_cumulative_output_tokens`, and the output of compaction summaries is not counted. The
   default, `None`, means no limit.
+- `DaytonaCodeExecToolProvider`: runs code in a [Daytona](https://www.daytona.com) cloud sandbox.
+  Install with `stirrup[daytona]` and set `DAYTONA_API_KEY`. `timeout` is the lifetime of the
+  sandbox, `create_timeout` limits how long it may take to start, and `image` takes a registry
+  reference, a `daytona.v2.ImageBuilder` (for example from a Dockerfile) or an image that is already
+  in your Daytona project.
 
 ## v0.2.1 (2026-10-22)
 
@@ -65,7 +70,6 @@ actual emission order. `blocks` is the only stored content; the channel-era
 
 ### Added
 
-- `DaytonaCodeExecToolProvider`: Daytona cloud sandbox backend for code execution. Install with `stirrup[daytona]`; set `DAYTONA_API_KEY`. Supports `snapshot`, `image`, `timeout` (converted to `ttl_minutes`), `auto_stop_interval`, `config`, `sandbox_kwargs`, and `allowed_commands`. Commands run in per-command sandbox sessions (stdout/stderr captured separately, no shell state leaks between calls); working directory is resolved from the snapshot or image at startup.
 - Assistant block types, discriminated on `kind`: `TextBlock`, `ReasoningBlock`
   (in-band), `SignedReasoningBlock` (opaque signature passback),
   `RedactedReasoningBlock` (opaque withheld-reasoning payload), `ReasoningRefBlock`
