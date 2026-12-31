@@ -16,10 +16,11 @@ from stirrup.core.cache import (
     CacheState,
     deserialize_messages,
 )
-from stirrup.core.exceptions import ContextOverflowError, OutputTokenLimitError
+from stirrup.core.exceptions import CompactionRequiredError, ContextOverflowError, OutputTokenLimitError
 from stirrup.core.models import (
     AssistantMessage,
     ChatMessage,
+    EmptyParams,
     ImageContentBlock,
     LLMClient,
     ReasoningBlock,
@@ -37,6 +38,7 @@ from stirrup.core.models import (
     UserMessage,
     joined_text,
 )
+from stirrup.prompts import MESSAGE_SUMMARIZER
 from stirrup.tools import default_tools
 from stirrup.tools.finish import SIMPLE_FINISH_TOOL, FinishParams
 
@@ -383,7 +385,7 @@ async def test_agent_max_turns() -> None:
     assert "token_usage" in run_metadata
 
 
-async def test_context_overflow_unwinds_one_turn_and_retries() -> None:
+async def test_context_overflow_unwinds_one_turn_summarizes_and_retries() -> None:
     responses = [
         AssistantMessage(
             blocks=[
@@ -398,6 +400,10 @@ async def test_context_overflow_unwinds_one_turn_and_retries() -> None:
             token_usage=TokenUsage(input=100, answer=50),
         ),
         ContextOverflowError("too much context"),
+        AssistantMessage(
+            blocks=[TextBlock(text="Summary of the work so far.")],
+            token_usage=TokenUsage(input=100, answer=50),
+        ),
         AssistantMessage(
             blocks=[
                 TextBlock(text="Recovered"),
@@ -425,7 +431,9 @@ async def test_context_overflow_unwinds_one_turn_and_retries() -> None:
 
     assert finish_params is not None
     assert finish_params.reason == "Recovered"
-    assert client.call_count == 4
+    assert client.call_count == 5
+    [summary] = [msg for msg in history[-1] if isinstance(msg, SummaryMessage)]
+    assert summary.trigger == "token_overflow"
     assistant_contents = [
         joined_text(msg.blocks) for group in history for msg in group if isinstance(msg, AssistantMessage)
     ]
@@ -465,6 +473,10 @@ async def test_context_overflow_removes_unwound_turn_metadata() -> None:
             token_usage=TokenUsage(input=100, answer=50),
         ),
         ContextOverflowError("too much context"),
+        AssistantMessage(
+            blocks=[TextBlock(text="Summary of the work so far.")],
+            token_usage=TokenUsage(input=100, answer=50),
+        ),
         AssistantMessage(
             blocks=[
                 TextBlock(text="Recovered"),
@@ -511,6 +523,10 @@ async def test_context_overflow_turn_count_uses_surviving_progress() -> None:
         ),
         ContextOverflowError("too much context"),
         AssistantMessage(
+            blocks=[TextBlock(text="Summary of the work so far.")],
+            token_usage=TokenUsage(input=100, answer=50),
+        ),
+        AssistantMessage(
             blocks=[
                 TextBlock(text="Recovered second step"),
             ],
@@ -549,6 +565,58 @@ async def test_context_overflow_turn_count_uses_surviving_progress() -> None:
     assert finish_params is not None
     assert finish_params.reason == "Finished after recovery"
     assert assistant_contents == ["First step", "Recovered second step", "Done"]
+
+
+class HugeToolOutputClient(LLMClient):
+    """Overflows on any request carrying the huge tool output; the model keeps asking for it."""
+
+    def __init__(self) -> None:
+        self.call_count = 0
+
+    @property
+    def model_slug(self) -> str:
+        return "huge-output-model"
+
+    @property
+    def context_window_tokens(self) -> int:
+        return 1_000_000
+
+    async def generate(self, messages: list[ChatMessage], tools: dict[str, Tool]) -> AssistantMessage:  # noqa: ARG002
+        self.call_count += 1
+        if self.call_count > 20:
+            raise RuntimeError("agent kept retrying the same overflow")
+        if any(isinstance(msg, ToolMessage) and msg.content == "HUGE" for msg in messages):
+            raise ContextOverflowError("too much context")
+        last = messages[-1]
+        if (
+            isinstance(last, UserMessage)
+            and isinstance(last.content, str)
+            and last.content.startswith(MESSAGE_SUMMARIZER)
+        ):
+            return _text_response("Summary of the work so far.")
+        if self.call_count == 1:
+            return _text_response("Planning")
+        return AssistantMessage(
+            blocks=[ToolCall(name="read_huge", arguments="{}", tool_call_id=f"call_{self.call_count}")],
+            token_usage=TokenUsage(input=100, answer=50),
+        )
+
+
+async def test_context_overflow_from_an_oversized_tool_output_stops_instead_of_looping() -> None:
+    client = HugeToolOutputClient()
+    read_huge = Tool[EmptyParams, None](
+        name="read_huge",
+        description="Read a huge file",
+        parameters=EmptyParams,
+        executor=lambda _params: ToolResult(content="HUGE"),
+    )
+    agent = Agent(client=client, name="test-agent", max_turns=30, tools=[read_huge], finish_tool=SIMPLE_FINISH_TOOL)
+
+    with pytest.raises(ContextOverflowError, match="summarized context"):
+        async with agent.session(cache_on_interrupt=False) as session:
+            await session.run([UserMessage(content="Do the task")])
+
+    assert client.call_count < 10
 
 
 async def test_cache_state_preserves_run_metadata_by_turn() -> None:
@@ -711,7 +779,7 @@ def test_v01_uncorrelatable_tool_result_raises(history: list[dict[str, object]])
 async def test_cache_state_preserves_special_user_message_types() -> None:
     state = CacheState(
         msgs=[
-            SummaryMessage(content="Summary", replaced_ids=["turn-1", "turn-2"]),
+            SummaryMessage(content="Summary", replaced_ids=["turn-1", "turn-2"], trigger="image_count"),
             TurnWarningMessage(content="One turn left"),
             UserMessage(content="Regular user message"),
         ],
@@ -724,6 +792,7 @@ async def test_cache_state_preserves_special_user_message_types() -> None:
 
     assert isinstance(restored.msgs[0], SummaryMessage)
     assert restored.msgs[0].replaced_ids == ["turn-1", "turn-2"]
+    assert restored.msgs[0].trigger == "image_count"
     assert isinstance(restored.msgs[1], TurnWarningMessage)
     assert type(restored.msgs[2]) is UserMessage
 
@@ -1558,6 +1627,59 @@ async def test_allow_successive_assistant_messages() -> None:
     assert len(continue_messages) == 0
 
 
+@pytest.mark.parametrize(
+    ("max_turns", "max_cumulative_output_tokens", "expected_calls", "expected_warnings", "finishes"),
+    [
+        (30, None, 3, [], True),
+        (30, 1_000, 2, ["You have 400 output tokens remaining"], False),
+        (3, 1_000, 2, ["You have 2 turns and 400 output tokens remaining"], False),
+        (2, 1_000, 2, ["This is the last turn. Please finish the task by calling a finish tool."], False),
+    ],
+)
+async def test_max_cumulative_output_tokens_warns_then_stops(
+    max_turns: int,
+    max_cumulative_output_tokens: int | None,
+    expected_calls: int,
+    expected_warnings: list[str],
+    finishes: bool,
+) -> None:
+    """Output tokens count reasoning; one warning covers whichever limits are near, except tokens on the last turn."""
+    working = TokenUsage(input=100, answer=300, reasoning=300)
+    responses = [
+        AssistantMessage(blocks=[TextBlock(text="Working")], token_usage=working),
+        AssistantMessage(blocks=[TextBlock(text="Still working")], token_usage=working),
+        AssistantMessage(
+            blocks=[
+                ToolCall(
+                    name=DEFAULT_FINISH_TOOL_NAME,
+                    arguments='{"reason": "Task completed", "paths": []}',
+                    tool_call_id="call_1",
+                ),
+            ],
+            token_usage=TokenUsage(input=100, answer=50),
+        ),
+    ]
+    client = MockLLMClient(responses)
+    agent = Agent(
+        client=client,
+        name="test-agent",
+        max_turns=max_turns,
+        max_cumulative_output_tokens=max_cumulative_output_tokens,
+        output_tokens_remaining_warning_threshold=500,
+        tools=[],
+        finish_tool=SIMPLE_FINISH_TOOL,
+    )
+
+    async with agent.session(cache_on_interrupt=False) as session:
+        finish_params, history, _ = await session.run([UserMessage(content="Test task")])
+
+    assert (finish_params is not None) == finishes
+    assert client.call_count == expected_calls
+    warnings = [str(m.content) for group in history for m in group if isinstance(m, TurnWarningMessage)]
+    assert len(warnings) == len(expected_warnings)
+    assert all(w.startswith(e) for w, e in zip(warnings, expected_warnings, strict=True))
+
+
 async def test_summarize_history_has_one_summary_per_trajectory() -> None:
     """Test that each sub-trajectory in history contains at most one SummaryMessage.
 
@@ -1643,6 +1765,7 @@ async def test_summarize_history_has_one_summary_per_trajectory() -> None:
 
     # The summary content should be different between history[1] and history[2]
     assert summaries_1[0].content != summaries_2[0].content
+    assert summaries_1[0].trigger == summaries_2[0].trigger == "token_threshold"
 
 
 async def test_summarization_context_overflow_unwinds_and_retries() -> None:
@@ -1783,6 +1906,136 @@ async def test_summarizer_tool_call_only_exhausts_retries_and_raises() -> None:
     with pytest.raises(RuntimeError, match="no text blocks"):
         async with agent.session() as session:
             await session.run([SystemMessage(content="System prompt"), UserMessage(content="Do the task")])
+
+
+def _text_response(text: str, *, input_tokens: int = 100) -> AssistantMessage:
+    return AssistantMessage(blocks=[TextBlock(text=text)], token_usage=TokenUsage(input=input_tokens, answer=50))
+
+
+def _finish_response() -> AssistantMessage:
+    return AssistantMessage(
+        blocks=[
+            ToolCall(
+                name=DEFAULT_FINISH_TOOL_NAME,
+                arguments='{"reason": "Completed", "paths": []}',
+                tool_call_id="call_finish",
+            ),
+        ],
+        token_usage=TokenUsage(input=100, answer=50),
+    )
+
+
+def _image_task() -> list[ChatMessage]:
+    return [SystemMessage(content="System prompt"), UserMessage(content=["Do the task", _sample_png_block()])]
+
+
+class ImageLimitClient(LLMClient):
+    """Rejects any request carrying more than ``limit`` images; otherwise screenshots until done."""
+
+    def __init__(self, *, limit: int, screenshots: int) -> None:
+        self.limit = limit
+        self.screenshots = screenshots
+        self.taken = 0
+        self.rejected = 0
+        self.summary_image_counts: list[int] = []
+
+    @property
+    def model_slug(self) -> str:
+        return "image-limit-model"
+
+    @property
+    def context_window_tokens(self) -> int:
+        return 1_000_000
+
+    async def generate(self, messages: list[ChatMessage], tools: dict[str, Tool]) -> AssistantMessage:  # noqa: ARG002
+        images = _image_count(messages)
+        if images > self.limit:
+            self.rejected += 1
+            raise CompactionRequiredError(
+                f"request contains {images} images, exceeding the maximum of {self.limit}", reason="image_count"
+            )
+        last = messages[-1]
+        if (
+            isinstance(last, UserMessage)
+            and isinstance(last.content, str)
+            and last.content.startswith(MESSAGE_SUMMARIZER)
+        ):
+            self.summary_image_counts.append(images)
+            return _text_response("Took screenshots of the page.")
+        if self.taken < self.screenshots:
+            self.taken += 1
+            return AssistantMessage(
+                blocks=[ToolCall(name="screenshot", arguments="{}", tool_call_id=f"call_{self.taken}")],
+                token_usage=TokenUsage(input=100, answer=50),
+            )
+        return _finish_response()
+
+
+def _image_count(messages: list[ChatMessage]) -> int:
+    return sum(
+        isinstance(block, ImageContentBlock)
+        for msg in messages
+        if isinstance(msg, UserMessage | ToolMessage) and isinstance(msg.content, list)
+        for block in msg.content
+    )
+
+
+def _screenshot_tool() -> Tool[EmptyParams, None]:
+    return Tool[EmptyParams, None](
+        name="screenshot",
+        description="Take a screenshot",
+        parameters=EmptyParams,
+        executor=lambda _params: ToolResult(content=["screenshot", _sample_png_block()]),
+    )
+
+
+async def test_image_limit_rejections_compact_and_the_run_finishes() -> None:
+    client = ImageLimitClient(limit=3, screenshots=6)
+    agent = Agent(
+        client=client, name="test-agent", max_turns=30, tools=[_screenshot_tool()], finish_tool=SIMPLE_FINISH_TOOL
+    )
+
+    async with agent.session() as session:
+        finish_params, history, _ = await session.run(_image_task())
+
+    assert finish_params is not None
+    assert client.rejected > 0
+    # Each summary was written from accepted history, with its images.
+    assert client.summary_image_counts
+    assert all(0 < count <= client.limit for count in client.summary_image_counts)
+    assert len(history) == len(client.summary_image_counts) + 1
+    triggers = [msg.trigger for messages in history for msg in messages if isinstance(msg, SummaryMessage)]
+    assert triggers == ["image_count"] * len(client.summary_image_counts)
+
+
+async def test_compaction_required_with_no_turn_to_drop_propagates_the_original_error() -> None:
+    client = MockLLMClient(
+        [_text_response("First step"), CompactionRequiredError("too many images", reason="image_count")]
+    )
+    agent = Agent(client=client, name="test-agent", max_turns=5, tools=[], finish_tool=SIMPLE_FINISH_TOOL)
+
+    with pytest.raises(CompactionRequiredError, match="too many images"):
+        async with agent.session() as session:
+            await session.run(_image_task())
+
+    assert client.call_count == 2
+
+
+async def test_compaction_required_after_compacting_propagates() -> None:
+    client = MockLLMClient(
+        [
+            _text_response("First step"),
+            _text_response("Second step"),
+            CompactionRequiredError("request too large", reason="request_size"),
+            _text_response("Summary of the work so far."),
+            CompactionRequiredError("still too large", reason="request_size"),
+        ]
+    )
+    agent = Agent(client=client, name="test-agent", max_turns=5, tools=[], finish_tool=SIMPLE_FINISH_TOOL)
+
+    with pytest.raises(CompactionRequiredError, match="still too large"):
+        async with agent.session() as session:
+            await session.run(_image_task())
 
 
 async def test_shared_subagent_normalizes_absolute_local_output_and_rejects_directory() -> None:

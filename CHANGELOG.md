@@ -1,6 +1,40 @@
 # Changelog
 
-## v0.2.0 (unreleased)
+## Unreleased
+
+### Added
+
+- `Agent(max_cumulative_output_tokens=...)`: a limit on the agent's total output tokens across
+  all turns of the run, reasoning included, that works like `max_turns`. Once
+  `output_tokens_remaining_warning_threshold` (default 50,000) or fewer remain, each turn's
+  `TurnWarningMessage` gives the tokens left, in the same message as the turns left when both
+  apply; the last turn gets the turns warning only. The run stops before the next turn once the
+  limit is reached and returns `finish_params=None`, as at `max_turns`. The last turn can go
+  over the limit. Each agent counts only its own turns, so sub-agents take their own
+  `max_cumulative_output_tokens`, and the output of compaction summaries is not counted. The
+  default, `None`, means no limit.
+
+## v0.2.1 (2026-10-22)
+
+### Changed
+
+- A `ContextOverflowError` now drops the latest turn, summarizes the rest and retries the step
+  once, recording `trigger="token_overflow"`, the same flow as `CompactionRequiredError`.
+  Previously it only dropped the turn, so a turn that kept producing an oversized tool output
+  could retry forever. `recover_from_context_overflow=False` still disables recovery.
+
+### Added
+
+- `CompactionRequiredError(reason=...)`: an `LLMClient` raises it when a request was
+  rejected for a limit compaction can fix, too many images (`"image_count"`) or too many
+  request bytes (`"request_size"`). The agent drops the latest turn, summarizes the rest
+  and retries the step once.
+- `SummaryMessage.trigger`: why the agent summarized, `"token_threshold"` when usage
+  crossed the summarization cutoff, otherwise the `CompactionRequiredError` reason.
+  Histories saved without it load as `"token_threshold"`, the only trigger before this
+  release.
+
+## v0.2.0 (2026-08-04)
 
 Assistant messages are now block-based (SP-001): an assistant turn is an ordered
 sequence of blocks — reasoning, text, tool calls, media — preserving the model's

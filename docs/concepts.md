@@ -18,6 +18,7 @@ agent = Agent(
     client=client,                                        # (required) LLM client for generating responses
     name="my_agent",                                      # (required) Agent name for logging
     max_turns=30,                                         # (default: 30) Max iterations before stopping
+    max_cumulative_output_tokens=None,                    # (default: None) Max total output tokens across the run
     system_prompt="You are an agent specializing in ...", # (default: None) Instructions prepended to runs
     tools=None,                                           # (default: default_tools()) Available tools
     finish_tool=None,                                     # (default: SIMPLE_FINISH_TOOL) Completion signal(s)
@@ -37,6 +38,7 @@ agent = Agent(
     | `client` | `LLMClient` | required | LLM client (use factory methods or create directly) |
     | `name` | `str` | required | Agent name for logging |
     | `max_turns` | `int` | `30` | Maximum turns before stopping |
+    | `max_cumulative_output_tokens` | `int \| None` | `None` | Maximum total output tokens across all turns of the run, reasoning included, before stopping; compaction summaries are not counted; `None` means no limit |
     | `system_prompt` | `str \| None` | `None` | System prompt prepended to runs |
     | `tools` | `list[Tool \| ToolProvider] \| None` | `default_tools()` | Available tools |
     | `finish_tool` | `Tool \| list[Tool]` | `SIMPLE_FINISH_TOOL` | Tool(s) to signal completion |
@@ -44,7 +46,7 @@ agent = Agent(
     | `run_sync_in_thread` | `bool` | `True` | Run sync tools in separate thread |
     | `text_only_tool_responses` | `bool` | `True` | Extract images to user messages |
     | `block_successive_assistant_messages` | `bool` | `True` | Inject continue prompt to prevent back-to-back assistant messages |
-    | `recover_from_context_overflow` | `bool` | `True` | Retry context overflows by unwinding recent completed turns |
+    | `recover_from_context_overflow` | `bool` | `True` | Recover from context overflows by dropping the latest turn and summarizing |
     | `logger` | `AgentLoggerBase \| None` | `None` | Custom logger instance |
 
 ### Understanding Agent Output
@@ -477,9 +479,19 @@ whose error codes depend on the upstream provider) surface a plain `BadRequestEr
 so this recovery does not trigger for them — proactive summarization at
 `context_summarization_cutoff` remains the primary protection.
 
-When overflow happens, the agent removes the latest completed assistant turn. It will not remove the original prompt, existing summaries, or the only completed turn after either boundary; this ensures the surviving trajectory still has forward progress.
+When overflow happens, the agent removes the latest completed assistant turn, summarizes the rest and retries the step once; the summary records `trigger="token_overflow"`. It will not remove the original prompt, existing summaries, or the only completed turn after either boundary; this ensures the surviving trajectory still has forward progress.
 
 This also applies when eager summarization overflows. Any removed turn is also removed from final metadata and does not count against `max_turns`.
+
+### Compaction on Client Request
+
+A client raises `CompactionRequiredError` when the provider rejects a request for a limit
+compaction can fix: too many images (`reason="image_count"`) or too many request bytes
+(`reason="request_size"`). The agent drops the latest completed turn, summarizes the rest
+and retries the step once. If the retry fails again, or no turn can be removed, the error
+surfaces. Each `SummaryMessage` records why it was created in `trigger`:
+`"token_threshold"` for proactive summarization, `"token_overflow"` after a context overflow,
+otherwise the error's `reason`.
 
 To fail immediately instead:
 
@@ -491,7 +503,9 @@ agent = Agent(
 )
 ```
 
-Recovery only covers `ContextOverflowError`. Two other client failures deliberately abort the run:
+`recover_from_context_overflow=False` also disables compaction on `CompactionRequiredError`.
+
+Recovery only covers `ContextOverflowError` and `CompactionRequiredError`. Two other client failures deliberately abort the run:
 
 - Summarization is itself a model call, so `summarize_messages` can raise `OutputTokenLimitError`
   out of `session.run()` even though you never call it directly. Retrying it with the same
